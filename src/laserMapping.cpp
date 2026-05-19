@@ -53,6 +53,7 @@
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/pcd_io.h>
 #include <sensor_msgs/PointCloud2.h>
+#include <sensor_msgs/NavSatFix.h>
 #include <tf/transform_datatypes.h>
 #include <tf/transform_broadcaster.h>
 #include <geometry_msgs/Vector3.h>
@@ -82,7 +83,7 @@ mutex mtx_buffer;
 condition_variable sig_buffer;
 
 string root_dir = ROOT_DIR;
-string map_file_path, lid_topic, imu_topic;
+string map_file_path, lid_topic, imu_topic, gnss_topic;
 
 double res_mean_last = 0.05, total_residual = 0.0;
 double last_timestamp_lidar = 0, last_timestamp_imu = -1.0;
@@ -94,6 +95,7 @@ int    iterCount = 0, feats_down_size = 0, NUM_MAX_ITERATIONS = 0, laserCloudVal
 bool   point_selected_surf[100000] = {0};
 bool   lidar_pushed, flg_first_scan = true, flg_exit = false, flg_EKF_inited;
 bool   scan_pub_en = false, dense_pub_en = false, scan_body_pub_en = false;
+bool   gnss_en = false, gnss_origin_set = false, gnss_use_altitude = true, gnss_map_align_set = false;
 int lidar_type;
 
 vector<vector<int>>  pointSearchInd_surf; 
@@ -104,6 +106,22 @@ vector<double>       extrinR(9, 0.0);
 deque<double>                     time_buffer;
 deque<PointCloudXYZI::Ptr>        lidar_buffer;
 deque<sensor_msgs::Imu::ConstPtr> imu_buffer;
+
+struct GnssMeasure
+{
+    double time = 0.0;
+    V3D pos = Zero3d;
+    M3D cov = Eye3d;
+};
+
+deque<GnssMeasure> gnss_buffer;
+V3D gnss_origin_ecef = Zero3d;
+V3D gnss_map_offset = Zero3d;
+M3D gnss_R_enu_to_map = Eye3d;
+double gnss_origin_lat = 0.0, gnss_origin_lon = 0.0;
+double gnss_pos_noise = 1.0, gnss_min_cov = 0.01, gnss_max_age = 0.2, gnss_time_offset = 0.0, gnss_yaw_deg = 0.0;
+vector<double> gnss_extrinT(3, 0.0);
+V3D Gnss_T_wrt_IMU(Zero3d);
 
 PointCloudXYZI::Ptr featsFromMap(new PointCloudXYZI());
 PointCloudXYZI::Ptr feats_undistort(new PointCloudXYZI());
@@ -361,6 +379,136 @@ void imu_cbk(const sensor_msgs::Imu::ConstPtr &msg_in)
     imu_buffer.push_back(msg);
     mtx_buffer.unlock();
     sig_buffer.notify_all();
+}
+
+V3D llh_to_ecef(const double lat_rad, const double lon_rad, const double alt)
+{
+    constexpr double a = 6378137.0;
+    constexpr double e2 = 6.69437999014e-3;
+    const double sin_lat = sin(lat_rad);
+    const double cos_lat = cos(lat_rad);
+    const double sin_lon = sin(lon_rad);
+    const double cos_lon = cos(lon_rad);
+    const double n = a / sqrt(1.0 - e2 * sin_lat * sin_lat);
+
+    V3D ecef;
+    ecef << (n + alt) * cos_lat * cos_lon,
+            (n + alt) * cos_lat * sin_lon,
+            (n * (1.0 - e2) + alt) * sin_lat;
+    return ecef;
+}
+
+V3D ecef_to_enu(const V3D &ecef)
+{
+    const double sin_lat = sin(gnss_origin_lat);
+    const double cos_lat = cos(gnss_origin_lat);
+    const double sin_lon = sin(gnss_origin_lon);
+    const double cos_lon = cos(gnss_origin_lon);
+    const V3D d = ecef - gnss_origin_ecef;
+
+    V3D enu;
+    enu << -sin_lon * d(0) + cos_lon * d(1),
+           -sin_lat * cos_lon * d(0) - sin_lat * sin_lon * d(1) + cos_lat * d(2),
+            cos_lat * cos_lon * d(0) + cos_lat * sin_lon * d(1) + sin_lat * d(2);
+    return enu;
+}
+
+void gnss_cbk(const sensor_msgs::NavSatFix::ConstPtr &msg)
+{
+    if (!gnss_en || msg->status.status < sensor_msgs::NavSatStatus::STATUS_FIX) return;
+    if (!isfinite(msg->latitude) || !isfinite(msg->longitude) || !isfinite(msg->altitude)) return;
+
+    const double lat = msg->latitude * M_PI / 180.0;
+    const double lon = msg->longitude * M_PI / 180.0;
+    const double alt = gnss_use_altitude ? msg->altitude : 0.0;
+    const V3D ecef = llh_to_ecef(lat, lon, alt);
+
+    GnssMeasure meas;
+    meas.time = msg->header.stamp.toSec() - gnss_time_offset;
+    if (meas.time <= 0.0) meas.time = ros::Time::now().toSec();
+
+    mtx_buffer.lock();
+    if (!gnss_origin_set)
+    {
+        gnss_origin_lat = lat;
+        gnss_origin_lon = lon;
+        gnss_origin_ecef = ecef;
+        gnss_origin_set = true;
+        ROS_INFO("GNSS origin initialized at lat %.9f lon %.9f alt %.3f",
+                 msg->latitude, msg->longitude, alt);
+    }
+
+    meas.pos = ecef_to_enu(ecef);
+    meas.cov = M3D::Identity() * gnss_pos_noise * gnss_pos_noise;
+    if (msg->position_covariance_type != sensor_msgs::NavSatFix::COVARIANCE_TYPE_UNKNOWN)
+    {
+        meas.cov(0, 0) = max(gnss_min_cov, msg->position_covariance[0]);
+        meas.cov(1, 1) = max(gnss_min_cov, msg->position_covariance[4]);
+        meas.cov(2, 2) = max(gnss_min_cov, msg->position_covariance[8]);
+    }
+    if (!gnss_use_altitude) meas.cov(2, 2) = 1e6;
+
+    gnss_buffer.push_back(meas);
+    while (gnss_buffer.size() > 200) gnss_buffer.pop_front();
+    mtx_buffer.unlock();
+}
+
+bool pop_gnss_measurement(const double t, GnssMeasure &meas)
+{
+    if (!gnss_en || gnss_buffer.empty()) return false;
+
+    mtx_buffer.lock();
+    bool found = false;
+    while (!gnss_buffer.empty() && gnss_buffer.front().time <= t)
+    {
+        meas = gnss_buffer.front();
+        gnss_buffer.pop_front();
+        found = true;
+    }
+    mtx_buffer.unlock();
+
+    return found && fabs(t - meas.time) <= gnss_max_age;
+}
+
+void apply_gnss_update(const double t)
+{
+    GnssMeasure meas;
+    if (!pop_gnss_measurement(t, meas)) return;
+
+    state_ikfom state = kf.get_x();
+    esekfom::esekf<state_ikfom, 12, input_ikfom>::cov P = kf.get_P();
+
+    Eigen::Matrix<double, 3, 23> H = Eigen::Matrix<double, 3, 23>::Zero();
+    H.block<3, 3>(0, 0) = M3D::Identity();
+
+    M3D lever_skew;
+    lever_skew << SKEW_SYM_MATRX(Gnss_T_wrt_IMU);
+    H.block<3, 3>(0, 3) = -state.rot.toRotationMatrix() * lever_skew;
+
+    const V3D pred = state.pos + state.rot * Gnss_T_wrt_IMU;
+    const V3D meas_pos = gnss_R_enu_to_map * meas.pos;
+    if (!gnss_map_align_set)
+    {
+        gnss_map_offset = pred - meas_pos;
+        gnss_map_align_set = true;
+        ROS_INFO("GNSS map offset initialized: %.3f %.3f %.3f",
+                 gnss_map_offset(0), gnss_map_offset(1), gnss_map_offset(2));
+    }
+
+    const V3D residual = (meas_pos + gnss_map_offset) - pred;
+    const M3D R = gnss_R_enu_to_map * meas.cov * gnss_R_enu_to_map.transpose();
+    const M3D S = H * P * H.transpose() + R;
+    const Eigen::Matrix<double, 23, 3> K = P * H.transpose() * S.inverse();
+    const Eigen::Matrix<double, 23, 1> dx = K * residual;
+    const Eigen::Matrix<double, 23, 23> I_KH =
+        Eigen::Matrix<double, 23, 23>::Identity() - K * H;
+
+    state.boxplus(dx);
+    P = I_KH * P * I_KH.transpose() + K * R * K.transpose();
+    kf.change_x(state);
+    kf.change_P(P);
+    state_point = state;
+    pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
 }
 
 double lidar_mean_scantime = 0.0;
@@ -766,6 +914,14 @@ int main(int argc, char** argv)
     nh.param<string>("map_file_path",map_file_path,"");
     nh.param<string>("common/lid_topic",lid_topic,"/livox/lidar");
     nh.param<string>("common/imu_topic", imu_topic,"/livox/imu");
+    nh.param<bool>("common/gnss_en", gnss_en, false);
+    nh.param<string>("common/gnss_topic", gnss_topic, "/fix");
+    nh.param<double>("common/gnss_pos_noise", gnss_pos_noise, 1.0);
+    nh.param<double>("common/gnss_min_cov", gnss_min_cov, 0.01);
+    nh.param<double>("common/gnss_max_age", gnss_max_age, 0.2);
+    nh.param<double>("common/gnss_time_offset", gnss_time_offset, 0.0);
+    nh.param<double>("common/gnss_yaw_deg", gnss_yaw_deg, 0.0);
+    nh.param<bool>("common/gnss_use_altitude", gnss_use_altitude, true);
     nh.param<bool>("common/time_sync_en", time_sync_en, false);
     nh.param<double>("common/time_offset_lidar_to_imu", time_diff_lidar_to_imu, 0.0);
     nh.param<double>("filter_size_corner",filter_size_corner_min,0.5);
@@ -791,6 +947,7 @@ int main(int argc, char** argv)
     nh.param<int>("pcd_save/interval", pcd_save_interval, -1);
     nh.param<vector<double>>("mapping/extrinsic_T", extrinT, vector<double>());
     nh.param<vector<double>>("mapping/extrinsic_R", extrinR, vector<double>());
+    nh.param<vector<double>>("mapping/gnss_extrinsic_T", gnss_extrinT, vector<double>());
 
     p_pre->lidar_type = lidar_type;
     cout<<"p_pre->lidar_type "<<p_pre->lidar_type<<endl;
@@ -817,6 +974,11 @@ int main(int argc, char** argv)
 
     Lidar_T_wrt_IMU<<VEC_FROM_ARRAY(extrinT);
     Lidar_R_wrt_IMU<<MAT_FROM_ARRAY(extrinR);
+    Gnss_T_wrt_IMU<<VEC_FROM_ARRAY(gnss_extrinT);
+    const double gnss_yaw = gnss_yaw_deg * M_PI / 180.0;
+    gnss_R_enu_to_map << cos(gnss_yaw), -sin(gnss_yaw), 0.0,
+                         sin(gnss_yaw),  cos(gnss_yaw), 0.0,
+                         0.0,            0.0,           1.0;
     p_imu->set_extrinsic(Lidar_T_wrt_IMU, Lidar_R_wrt_IMU);
     p_imu->set_gyr_cov(V3D(gyr_cov, gyr_cov, gyr_cov));
     p_imu->set_acc_cov(V3D(acc_cov, acc_cov, acc_cov));
@@ -846,6 +1008,12 @@ int main(int argc, char** argv)
         nh.subscribe(lid_topic, 200000, livox_pcl_cbk) : \
         nh.subscribe(lid_topic, 200000, standard_pcl_cbk);
     ros::Subscriber sub_imu = nh.subscribe(imu_topic, 200000, imu_cbk);
+    ros::Subscriber sub_gnss;
+    if (gnss_en)
+    {
+        sub_gnss = nh.subscribe(gnss_topic, 2000, gnss_cbk);
+        ROS_INFO("GNSS fusion enabled, topic: %s", gnss_topic.c_str());
+    }
     ros::Publisher pubLaserCloudFull = nh.advertise<sensor_msgs::PointCloud2>
             ("/cloud_registered", 100000);
     ros::Publisher pubLaserCloudFull_body = nh.advertise<sensor_msgs::PointCloud2>
@@ -959,6 +1127,7 @@ int main(int argc, char** argv)
             double solve_H_time = 0;
             kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
             state_point = kf.get_x();
+            apply_gnss_update(lidar_end_time);
             euler_cur = SO3ToEuler(state_point.rot);
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
             geoQuat.x = state_point.rot.coeffs()[0];
