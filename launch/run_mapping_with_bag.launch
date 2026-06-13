@@ -1,0 +1,22 @@
+<launch>
+    <!-- One-click startup launch file for FAST-LIO Mapping and Rosbag Playback -->
+
+    <arg name="rviz" default="true" />
+    <arg name="play_rate" default="5.0" />
+    <arg name="bag_file" default="/home/ys/fastlio_ws/2026-06-12-17-49-16.bag" />
+
+    <!-- Enable simulation time for rosbag clock synchronization -->
+    <param name="/use_sim_time" value="true" />
+
+    <!-- 1. Include FAST-LIO mapping mid360 launch -->
+    <include file="$(find fast_lio)/launch/mapping_mid360.launch">
+        <arg name="rviz" value="$(arg rviz)" />
+        <arg name="use_sim_time" value="true" />
+    </include>
+
+    <!-- 2. Start rosbag playback node -->
+    <node pkg="rosbag" type="play" name="bag_player" 
+          args="-r $(arg play_rate) --clock $(arg bag_file)" 
+          output="screen" 
+          required="true" />
+</launch>

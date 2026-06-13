@@ -1,15 +1,15 @@
 common:
     lid_topic:  "/livox/lidar"
     imu_topic:  "/livox/imu"
-    gnss_en: false
+    gnss_en: true
     gnss_topic: "/gps/fix"
-    gnss_pos_noise: 1.0
-    gnss_min_cov: 0.01
-    gnss_max_age: 0.2
+    gnss_pos_noise: 0.5
+    gnss_min_cov: 0.001
+    gnss_max_age: 0.9
     gnss_time_offset: 0.0      # GNSS stamp correction: corrected_stamp = stamp - offset
-    gnss_yaw_deg: 0.0          # yaw from GNSS ENU frame to FAST-LIO camera_init frame
+    gnss_yaw_deg: -96.773       # yaw from GNSS ENU frame to FAST-LIO camera_init frame
     gnss_use_altitude: true
-    time_sync_en: false         # ONLY turn on when external time synchronization is really not possible
+    time_sync_en: true          # ONLY turn on when external time synchronization is really not possible
     time_offset_lidar_to_imu: 0.0 # Time offset between lidar and IMU calibrated by other algorithms, e.g. LI-Init (can be found in README).
                                   # This param will take effect no matter what time_sync_en is. So if the time offset is not known exactly, please set as 0.0
 
@@ -27,13 +27,13 @@ mapping:
     det_range:     100.0
     extrinsic_est_en:  false      # true: enable the online estimation of IMU-LiDAR extrinsic
     extrinsic_T: [ -0.011, -0.02329, 0.04412 ]
-    gnss_extrinsic_T: [ 0.0, 0.0, 0.0 ] # GNSS antenna position in IMU/body frame
+    gnss_extrinsic_T: [ -0.6, 0.1, 0.1 ] # GNSS antenna position in IMU/body frame
     extrinsic_R: [ 1, 0, 0,
                    0, 1, 0,
                    0, 0, 1]
 
 publish:
-    path_en:  false
+    path_en:  true
     scan_publish_en:  true       # false: close all the point cloud output
     dense_publish_en: true       # false: low down the points number in a global-frame point clouds scan.
     scan_bodyframe_pub_en: true  # true: output the point cloud scans in IMU-body-frame
