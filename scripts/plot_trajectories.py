@@ -101,10 +101,16 @@ def main():
     gps_llh = np.array(gps_llh)
     gps_statuses = np.array(gps_statuses)
 
-    # Convert to ENU
-    ref_lat = gps_llh[0, 0] * np.pi / 180.0
-    ref_lon = gps_llh[0, 1] * np.pi / 180.0
-    ref_ecef = llh_to_ecef(gps_llh[0, 0], gps_llh[0, 1], gps_llh[0, 2])
+    # Convert to ENU using the first RTK GPS message (status == 2) as origin
+    rtk_indices = np.where(gps_statuses == 2)[0]
+    if len(rtk_indices) == 0:
+        print("Error: No status 2 messages found")
+        sys.exit(1)
+    first_rtk_idx = rtk_indices[0]
+
+    ref_lat = gps_llh[first_rtk_idx, 0] * np.pi / 180.0
+    ref_lon = gps_llh[first_rtk_idx, 1] * np.pi / 180.0
+    ref_ecef = llh_to_ecef(gps_llh[first_rtk_idx, 0], gps_llh[first_rtk_idx, 1], gps_llh[first_rtk_idx, 2])
     gps_enu = []
     for i in range(len(gps_llh)):
         ecef = llh_to_ecef(gps_llh[i,0], gps_llh[i,1], gps_llh[i,2])
@@ -112,13 +118,17 @@ def main():
         gps_enu.append(enu)
     gps_enu = np.array(gps_enu)
 
-    # Load R_enu_to_map
+    # Load R_enu_to_map and gnss_map_offset
+    gnss_map_offset = np.zeros(3)
     with open(align_path, "r") as f:
-        line = f.readline().strip()
-        R_enu_to_map = np.array([float(x) for x in line.split()]).reshape(3, 3)
+        line1 = f.readline().strip()
+        R_enu_to_map = np.array([float(x) for x in line1.split()]).reshape(3, 3)
+        line2 = f.readline().strip()
+        if line2:
+            gnss_map_offset = np.array([float(x) for x in line2.split()])
 
     # Map GPS to mapping frame
-    gps_mapped = np.dot(gps_enu, R_enu_to_map.T)
+    gps_mapped = np.dot(gps_enu, R_enu_to_map.T) + gnss_map_offset
 
     # Sync timestamps for matched points
     bag = rosbag.Bag(bag_path)

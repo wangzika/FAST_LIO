@@ -96,6 +96,7 @@ bool   point_selected_surf[100000] = {0};
 bool   lidar_pushed, flg_first_scan = true, flg_exit = false, flg_EKF_inited;
 bool   scan_pub_en = false, dense_pub_en = false, scan_body_pub_en = false;
 bool   gnss_en = false, gnss_origin_set = false, gnss_use_altitude = true, gnss_map_align_set = false;
+int    gps_update_count = 0;
 int lidar_type;
 
 vector<vector<int>>  pointSearchInd_surf; 
@@ -417,12 +418,12 @@ V3D ecef_to_enu(const V3D &ecef)
 void gnss_cbk(const sensor_msgs::NavSatFix::ConstPtr &msg)
 {
     ROS_INFO("Received GNSS status: %d", (int)msg->status.status);
-    if (!gnss_en || msg->status.status < 0) return;
+    if (!gnss_en || msg->status.status < 2) return;
     if (!isfinite(msg->latitude) || !isfinite(msg->longitude) || !isfinite(msg->altitude)) return;
 
     const double lat = msg->latitude * M_PI / 180.0;
     const double lon = msg->longitude * M_PI / 180.0;
-    const double alt = gnss_use_altitude ? msg->altitude : 0.0;
+    const double alt = msg->altitude;
     const V3D ecef = llh_to_ecef(lat, lon, alt);
 
     mtx_buffer.lock();
@@ -447,7 +448,6 @@ void gnss_cbk(const sensor_msgs::NavSatFix::ConstPtr &msg)
     else if (msg->status.status == 1) std_dev = 0.5;
     
     meas.cov = M3D::Identity() * std_dev * std_dev;
-    if (!gnss_use_altitude) meas.cov(2, 2) = 1e6;
 
     gnss_buffer.push_back(meas);
     while (gnss_buffer.size() > 200) gnss_buffer.pop_front();
@@ -482,20 +482,17 @@ void apply_gnss_update(const double t)
     state_ikfom state = kf.get_x();
     esekfom::esekf<state_ikfom, 12, input_ikfom>::cov P = kf.get_P();
 
-    // Covariance inflation for position to prevent covariance starvation and ensure sufficient Kalman gain
-    P(0, 0) += std::max(0.05, 4.0 * meas.cov(0, 0));
-    P(1, 1) += std::max(0.05, 4.0 * meas.cov(1, 1));
-    P(2, 2) += std::max(0.05, 4.0 * meas.cov(2, 2));
-
-    Eigen::Matrix<double, 3, 23> H = Eigen::Matrix<double, 3, 23>::Zero();
-    H.block<3, 3>(0, 0) = M3D::Identity();
+    const V3D pred = state.pos + state.rot * Gnss_T_wrt_IMU;
+    V3D meas_enu = meas.pos;
+    if (!gnss_use_altitude)
+    {
+        meas_enu(2) = 0.0;
+    }
+    V3D meas_pos = gnss_R_enu_to_map * meas_enu + gnss_map_offset;
 
     M3D lever_skew;
     lever_skew << SKEW_SYM_MATRX(Gnss_T_wrt_IMU);
-    H.block<3, 3>(0, 3) = -state.rot.toRotationMatrix() * lever_skew;
 
-    const V3D pred = state.pos + state.rot * Gnss_T_wrt_IMU;
-    V3D meas_pos = gnss_R_enu_to_map * meas.pos;
     if (!gnss_map_align_set)
     {
         V3D gravity_vec(state.grav[0], state.grav[1], state.grav[2]);
@@ -524,9 +521,9 @@ void apply_gnss_update(const double t)
                  0.0,            0.0,           1.0;
                  
         gnss_R_enu_to_map = R_align * R_yaw;
-        meas_pos = gnss_R_enu_to_map * meas.pos;
+        gnss_map_offset = pred - gnss_R_enu_to_map * meas_enu;
+        meas_pos = gnss_R_enu_to_map * meas_enu + gnss_map_offset;
         
-        gnss_map_offset = V3D::Zero();
         gnss_map_align_set = true;
         ofstream fout_align;
         fout_align.open(DEBUG_FILE_DIR("gnss_align.txt"), ios::out);
@@ -535,42 +532,81 @@ void apply_gnss_update(const double t)
             fout_align << gnss_R_enu_to_map(0,0) << " " << gnss_R_enu_to_map(0,1) << " " << gnss_R_enu_to_map(0,2) << " "
                        << gnss_R_enu_to_map(1,0) << " " << gnss_R_enu_to_map(1,1) << " " << gnss_R_enu_to_map(1,2) << " "
                        << gnss_R_enu_to_map(2,0) << " " << gnss_R_enu_to_map(2,1) << " " << gnss_R_enu_to_map(2,2) << endl;
+            fout_align << gnss_map_offset(0) << " " << gnss_map_offset(1) << " " << gnss_map_offset(2) << endl;
             fout_align.close();
         }
         ROS_INFO("GNSS 3D alignment matrix computed:\n[%.4f, %.4f, %.4f\n %.4f, %.4f, %.4f\n %.4f, %.4f, %.4f]",
                  gnss_R_enu_to_map(0,0), gnss_R_enu_to_map(0,1), gnss_R_enu_to_map(0,2),
                  gnss_R_enu_to_map(1,0), gnss_R_enu_to_map(1,1), gnss_R_enu_to_map(1,2),
                  gnss_R_enu_to_map(2,0), gnss_R_enu_to_map(2,1), gnss_R_enu_to_map(2,2));
-        ROS_INFO("GNSS map offset initialized to zero");
+        ROS_INFO("GNSS map offset initialized to: %.4f, %.4f, %.4f",
+                 gnss_map_offset(0), gnss_map_offset(1), gnss_map_offset(2));
     }
 
-    const V3D residual = meas_pos - pred;
-    const M3D R = gnss_R_enu_to_map * meas.cov * gnss_R_enu_to_map.transpose();
+    // Robust 3D Map-Frame Update with ENU-rotated Covariance
+    // 1. Inflate position covariance in the ENU frame and rotate back
+    M3D P_pos = P.block<3, 3>(0, 0);
+    M3D P_enu = gnss_R_enu_to_map.transpose() * P_pos * gnss_R_enu_to_map;
+    P_enu(0, 0) += std::max(0.05, 4.0 * meas.cov(0, 0));
+    P_enu(1, 1) += std::max(0.05, 4.0 * meas.cov(1, 1));
+    P_enu(2, 2) += 0.05; // small vertical inflation to maintain soft tracking
+    P.block<3, 3>(0, 0) = gnss_R_enu_to_map * P_enu * gnss_R_enu_to_map.transpose();
+
+    // 2. Define 3D measurement matrix and residual in map frame
+    Eigen::Matrix<double, 3, 23> H = Eigen::Matrix<double, 3, 23>::Zero();
+    H.block<3, 3>(0, 0) = M3D::Identity();
+    H.block<3, 3>(0, 3) = -state.rot.toRotationMatrix() * lever_skew;
+
+    V3D residual = meas_pos - pred;
+
+    // 3. Outlier rejection by rotating residuals back to the ENU frame
+    if (gnss_map_align_set && gps_update_count > 10)
+    {
+        V3D residual_enu = gnss_R_enu_to_map.transpose() * residual;
+        double horiz_err = residual_enu.head<2>().norm();
+        if (horiz_err > 5.0)
+        {
+            ROS_WARN("GPS update rejected: horizontal residual %.3f exceeds threshold 5.0m", horiz_err);
+            return;
+        }
+    }
+
+    // 4. Define measurement covariance R (always use soft vertical constraint in ENU frame to prevent tilt-leakage divergence)
+    M3D cov_enu = meas.cov;
+    if (!gnss_use_altitude)
+    {
+        cov_enu(2, 2) = 1.0; // soft vertical constraint: std dev = 1.0m
+    }
+    else
+    {
+        cov_enu(2, 2) = 4.0;  // soft vertical constraint: std dev = 2.0m to smooth jumps
+    }
+    M3D R = gnss_R_enu_to_map * cov_enu * gnss_R_enu_to_map.transpose();
+
+    // 5. 3D EKF Update
     const M3D S = H * P * H.transpose() + R;
     const Eigen::Matrix<double, 23, 3> K = P * H.transpose() * S.inverse();
     const Eigen::Matrix<double, 23, 1> dx = K * residual;
-    ROS_INFO("GPS RTK: resid = %.3f %.3f %.3f | K_pos = %.4f %.4f %.4f | dx = %.4f %.4f %.4f",
-             residual(0), residual(1), residual(2),
-             K(0,0), K(1,1), K(2,2), dx(0), dx(1), dx(2));
 
+    ROS_INFO("GPS RTK: resid = %.3f %.3f %.3f | dx = %.4f %.4f %.4f",
+             residual(0), residual(1), residual(2), dx(0), dx(1), dx(2));
 
-
-    const Eigen::Matrix<double, 23, 23> I_KH =
-        Eigen::Matrix<double, 23, 23>::Identity() - K * H;
-
+    const Eigen::Matrix<double, 23, 23> I_KH = Eigen::Matrix<double, 23, 23>::Identity() - K * H;
     state.boxplus(dx);
     P = I_KH * P * I_KH.transpose() + K * R * K.transpose();
+
     kf.change_x(state);
     kf.change_P(P);
     state_point = state;
     pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
+    gps_update_count++;
 
     geometry_msgs::PoseStamped pose_stamped;
     pose_stamped.header.stamp = ros::Time().fromSec(meas.time);
     pose_stamped.header.frame_id = "camera_init";
     pose_stamped.pose.position.x = meas_pos(0);
     pose_stamped.pose.position.y = meas_pos(1);
-    pose_stamped.pose.position.z = meas_pos(2);
+    pose_stamped.pose.position.z = gnss_use_altitude ? meas_pos(2) : pred(2);
     pose_stamped.pose.orientation.w = 1.0;
     gnss_path_msg.poses.push_back(pose_stamped);
 }
@@ -829,6 +865,26 @@ void publish_odometry(const ros::Publisher & pubOdomAftMapped)
     q.setZ(odomAftMapped.pose.pose.orientation.z);
     transform.setRotation( q );
     br.sendTransform( tf::StampedTransform( transform, odomAftMapped.header.stamp, "camera_init", "body" ) );
+
+    // Publish TF from world to camera_init using GNSS calibration
+    if (gnss_map_align_set)
+    {
+        tf::Transform transform_world_to_map;
+        transform_world_to_map.setOrigin(tf::Vector3(gnss_map_offset(0), gnss_map_offset(1), gnss_map_offset(2)));
+        tf::Matrix3x3 tf_R(gnss_R_enu_to_map(0,0), gnss_R_enu_to_map(0,1), gnss_R_enu_to_map(0,2),
+                           gnss_R_enu_to_map(1,0), gnss_R_enu_to_map(1,1), gnss_R_enu_to_map(1,2),
+                           gnss_R_enu_to_map(2,0), gnss_R_enu_to_map(2,1), gnss_R_enu_to_map(2,2));
+        tf::Quaternion tf_q;
+        tf_R.getRotation(tf_q);
+        transform_world_to_map.setRotation(tf_q);
+        br.sendTransform(tf::StampedTransform(transform_world_to_map, odomAftMapped.header.stamp, "world", "camera_init"));
+    }
+    else
+    {
+        tf::Transform transform_world_to_map;
+        transform_world_to_map.setIdentity();
+        br.sendTransform(tf::StampedTransform(transform_world_to_map, odomAftMapped.header.stamp, "world", "camera_init"));
+    }
 }
 
 void publish_path(const ros::Publisher pubPath)
@@ -1200,6 +1256,10 @@ int main(int argc, char** argv)
             geoQuat.y = state_point.rot.coeffs()[1];
             geoQuat.z = state_point.rot.coeffs()[2];
             geoQuat.w = state_point.rot.coeffs()[3];
+
+            V3D ext_euler_out = SO3ToEuler(state_point.offset_R_L_I);
+            fout_out << setw(20) << Measures.lidar_beg_time - first_lidar_time << " " << euler_cur.transpose() << " " << state_point.pos.transpose() << " " << ext_euler_out.transpose() << " " << state_point.offset_T_L_I.transpose() << " " << state_point.vel.transpose() \
+                     << " " << state_point.bg.transpose() << " " << state_point.ba.transpose() << " " << state_point.grav << " " << feats_undistort->points.size() << endl;
 
             double t_update_end = omp_get_wtime();
 
