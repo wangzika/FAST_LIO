@@ -1,0 +1,21 @@
+<launch>
+    <arg name="lio_path_topic" default="/path" />
+    <arg name="gps_topic" default="/gps/fix" />
+    <arg name="frame_id" default="camera_init" />
+
+    <node pkg="fast_lio" type="align_rtk_lio_display.py" name="align_rtk_lio_display" output="screen">
+        <param name="lio_path_topic" value="$(arg lio_path_topic)" />
+        <param name="gps_topic" value="$(arg gps_topic)" />
+        <param name="frame_id" value="$(arg frame_id)" />
+        <param name="min_status" value="1" />
+        <param name="max_pair_dt" value="0.5" />
+        <param name="init_samples" value="40" />
+        <param name="init_time" value="50.0" />
+        <param name="min_distance" value="15.0" />
+        <param name="use_altitude" value="false" />
+        <param name="continuous_update" value="true" />
+        <param name="max_pairs" value="2000" />
+        <param name="max_fit_residual" value="8.0" />
+        <param name="min_inlier_ratio" value="0.5" />
+    </node>
+</launch>

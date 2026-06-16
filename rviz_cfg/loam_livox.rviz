@@ -154,7 +154,7 @@ Visualization Manager:
           Use Fixed Frame: true
           Use rainbow: true
           Value: false
-      Enabled: true
+      Enabled: false
       Name: mapping
     - Class: rviz/Group
       Displays:
@@ -200,7 +200,7 @@ Visualization Manager:
       Name: Axes
       Radius: 0.10000000149011612
       Reference Frame: <Fixed Frame>
-      Value: true
+      Value: false
     - Alpha: 1.0
       Buffer Length: 2
       Class: rviz/Path
@@ -251,7 +251,7 @@ Visualization Manager:
       Buffer Length: 2
       Class: rviz/Path
       Color: 138; 226; 52
-      Enabled: true
+      Enabled: false
       Head Diameter: 0
       Head Length: 0
       Length: 0.30000001192092896
@@ -268,6 +268,29 @@ Visualization Manager:
       Shaft Diameter: 0.4000000059604645
       Shaft Length: 0.4000000059604645
       Topic: /rtk_path
+      Unreliable: false
+      Value: false
+    - Alpha: 1.0
+      Buffer Length: 2
+      Class: rviz/Path
+      Color: 252; 233; 79
+      Enabled: true
+      Head Diameter: 0
+      Head Length: 0
+      Length: 0.30000001192092896
+      Line Style: Billboards
+      Line Width: 0.20000000298023224
+      Name: RTK Display Aligned
+      Offset:
+        X: 0
+        Y: 0
+        Z: 0
+      Pose Color: 252; 233; 79
+      Pose Style: None
+      Radius: 0.029999999329447746
+      Shaft Diameter: 0.4000000059604645
+      Shaft Length: 0.4000000059604645
+      Topic: /rtk_path_display_aligned
       Unreliable: false
       Value: true
     - Alpha: 1
