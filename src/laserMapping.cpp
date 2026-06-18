@@ -43,6 +43,7 @@
 #include <so3_math.h>
 #include <ros/ros.h>
 #include <Eigen/Core>
+#include <Eigen/Geometry>
 #include "IMU_Processing.hpp"
 #include <nav_msgs/Odometry.h>
 #include <nav_msgs/Path.h>
@@ -54,6 +55,7 @@
 #include <pcl/io/pcd_io.h>
 #include <sensor_msgs/PointCloud2.h>
 #include <sensor_msgs/NavSatFix.h>
+#include <std_msgs/Float64.h>
 #include <tf/transform_datatypes.h>
 #include <tf/transform_broadcaster.h>
 #include <geometry_msgs/Vector3.h>
@@ -115,6 +117,12 @@ struct GnssMeasure
     double time = 0.0;
     V3D pos = Zero3d;
     M3D cov = Eye3d;
+    M3D raw_cov = Eye3d;
+    int status = 0;
+    int cov_type = 0;
+    double lat = 0.0;
+    double lon = 0.0;
+    double alt = 0.0;
 };
 
 deque<GnssMeasure> gnss_buffer;
@@ -138,7 +146,9 @@ struct InitialAlignmentSample
 {
     double time;
     V3D gps_enu;
-    V3D lio_map;
+    V3D lio_map;      // Predicted GNSS antenna position in camera_init.
+    V3D lio_body_map; // Body/IMU position in camera_init.
+    M3D lio_rot;
 };
 deque<InitialAlignmentSample> initial_alignment_buffer;
 
@@ -146,16 +156,19 @@ V3D gnss_origin_ecef = Zero3d;
 V3D gnss_map_offset = Zero3d;
 M3D gnss_R_enu_to_map = Eye3d;
 double gnss_origin_lat = 0.0, gnss_origin_lon = 0.0;
-double gnss_pos_noise = 1.0, gnss_min_cov = 0.01, gnss_max_age = 0.2, gnss_time_offset = 0.0, gnss_yaw_deg = 0.0;
+double gnss_pos_noise = 1.0, gnss_min_cov = 0.01, gnss_max_age = 0.2, gnss_time_offset = 0.0, gnss_yaw_deg = 0.0, gnss_pitch_deg = 0.0;
+double gnss_start_delay = 0.0;
 double gnss_reject_horiz_thresh = 30.0, gnss_reject_vert_thresh = 30.0;
 bool gnss_fusion_update_en = false;
 bool gnss_update_attitude_en = false;
 string gnss_align_mode = "trajectory";
 int gnss_align_init_samples = 40;
 double gnss_align_init_time = 50.0, gnss_align_min_distance = 15.0;
-string compass_topic;
+double gnss_compass_init_yaw_refine_deg = 10.0;
+string compass_topic, compass_msg_type = "imu";
 double compass_time_offset = 0.0, compass_max_age = 0.2, compass_yaw_offset_deg = 0.0;
 double compass_max_step_deg = 5.0, compass_yaw_gain = 0.2;
+bool compass_yaw_in_degrees = false, compass_heading_clockwise_north = false;
 vector<double> gnss_extrinT(3, 0.0);
 V3D Gnss_T_wrt_IMU(Zero3d);
 
@@ -189,9 +202,194 @@ vect3 pos_lid;
 nav_msgs::Path path;
 nav_msgs::Path gnss_path_msg;
 nav_msgs::Path rtk_path_msg;
+nav_msgs::Path rtk_antenna_path_msg;
 nav_msgs::Odometry odomAftMapped;
+nav_msgs::Odometry rtkOdom;
 geometry_msgs::Quaternion geoQuat;
 geometry_msgs::PoseStamped msg_body_pose;
+ofstream fout_rtk_path;
+ofstream fout_runtime_status;
+ros::Publisher pubRtkOdom;
+
+struct RuntimeStatusLogRow
+{
+    string record;
+    double t = NAN;
+    double lidar_time = NAN;
+    double gnss_time = NAN;
+    double compass_time = NAN;
+    int status = -999999;
+    int cov_type = -999999;
+    int accepted = -999999;
+    int align_set = -999999;
+    int gps_update_count = -999999;
+    int lidar_buffer_size = -999999;
+    int imu_buffer_size = -999999;
+    int gnss_buffer_size = -999999;
+    int compass_buffer_size = -999999;
+    int feats_undistort_size = -999999;
+    int feats_down_size = -999999;
+    int map_points = -999999;
+    double lat = NAN;
+    double lon = NAN;
+    double alt = NAN;
+    double raw_e = NAN;
+    double raw_n = NAN;
+    double raw_u = NAN;
+    double raw_cov_x = NAN;
+    double raw_cov_y = NAN;
+    double raw_cov_z = NAN;
+    double used_cov_x = NAN;
+    double used_cov_y = NAN;
+    double used_cov_z = NAN;
+    double raw_yaw_deg = NAN;
+    double yaw_deg = NAN;
+    double compass_body_yaw_deg = NAN;
+    double align_yaw_deg = NAN;
+    double align_pitch_deg = NAN;
+    double state_x = NAN;
+    double state_y = NAN;
+    double state_z = NAN;
+    double roll_deg = NAN;
+    double pitch_deg = NAN;
+    double yaw_state_deg = NAN;
+    double vel_x = NAN;
+    double vel_y = NAN;
+    double vel_z = NAN;
+    double meas_x = NAN;
+    double meas_y = NAN;
+    double meas_z = NAN;
+    double residual_x = NAN;
+    double residual_y = NAN;
+    double residual_z = NAN;
+    double residual_h = NAN;
+    double gnss_age = NAN;
+    double dx_x = NAN;
+    double dx_y = NAN;
+    double dx_z = NAN;
+    double pos_dx_norm = NAN;
+    double rot_dx_x = NAN;
+    double rot_dx_y = NAN;
+    double rot_dx_z = NAN;
+    double p_pos_x = NAN;
+    double p_pos_y = NAN;
+    double p_pos_z = NAN;
+    double p_rot_x = NAN;
+    double p_rot_y = NAN;
+    double p_rot_z = NAN;
+    double process_time = NAN;
+    double icp_time = NAN;
+};
+
+void write_runtime_csv_double(ofstream &out, const double value)
+{
+    if (isfinite(value)) out << fixed << setprecision(9) << value;
+}
+
+void write_runtime_csv_int(ofstream &out, const int value)
+{
+    if (value != -999999) out << value;
+}
+
+void write_runtime_status_header()
+{
+    if (!fout_runtime_status) return;
+    fout_runtime_status
+        << "record,t,lidar_time,gnss_time,compass_time,status,cov_type,accepted,align_set,gps_update_count,"
+        << "lidar_buffer_size,imu_buffer_size,gnss_buffer_size,compass_buffer_size,feats_undistort_size,feats_down_size,map_points,"
+        << "lat,lon,alt,raw_e,raw_n,raw_u,raw_cov_x,raw_cov_y,raw_cov_z,used_cov_x,used_cov_y,used_cov_z,"
+        << "raw_yaw_deg,yaw_deg,compass_body_yaw_deg,align_yaw_deg,align_pitch_deg,state_x,state_y,state_z,roll_deg,pitch_deg,yaw_state_deg,"
+        << "vel_x,vel_y,vel_z,meas_x,meas_y,meas_z,residual_x,residual_y,residual_z,residual_h,gnss_age,"
+        << "dx_x,dx_y,dx_z,pos_dx_norm,rot_dx_x,rot_dx_y,rot_dx_z,p_pos_x,p_pos_y,p_pos_z,p_rot_x,p_rot_y,p_rot_z,"
+        << "process_time,icp_time" << endl;
+}
+
+void write_runtime_status_row(const RuntimeStatusLogRow &row)
+{
+    if (!fout_runtime_status) return;
+    fout_runtime_status << row.record << ",";
+    write_runtime_csv_double(fout_runtime_status, row.t); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.lidar_time); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.gnss_time); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.compass_time); fout_runtime_status << ",";
+    write_runtime_csv_int(fout_runtime_status, row.status); fout_runtime_status << ",";
+    write_runtime_csv_int(fout_runtime_status, row.cov_type); fout_runtime_status << ",";
+    write_runtime_csv_int(fout_runtime_status, row.accepted); fout_runtime_status << ",";
+    write_runtime_csv_int(fout_runtime_status, row.align_set); fout_runtime_status << ",";
+    write_runtime_csv_int(fout_runtime_status, row.gps_update_count); fout_runtime_status << ",";
+    write_runtime_csv_int(fout_runtime_status, row.lidar_buffer_size); fout_runtime_status << ",";
+    write_runtime_csv_int(fout_runtime_status, row.imu_buffer_size); fout_runtime_status << ",";
+    write_runtime_csv_int(fout_runtime_status, row.gnss_buffer_size); fout_runtime_status << ",";
+    write_runtime_csv_int(fout_runtime_status, row.compass_buffer_size); fout_runtime_status << ",";
+    write_runtime_csv_int(fout_runtime_status, row.feats_undistort_size); fout_runtime_status << ",";
+    write_runtime_csv_int(fout_runtime_status, row.feats_down_size); fout_runtime_status << ",";
+    write_runtime_csv_int(fout_runtime_status, row.map_points); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.lat); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.lon); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.alt); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.raw_e); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.raw_n); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.raw_u); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.raw_cov_x); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.raw_cov_y); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.raw_cov_z); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.used_cov_x); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.used_cov_y); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.used_cov_z); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.raw_yaw_deg); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.yaw_deg); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.compass_body_yaw_deg); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.align_yaw_deg); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.align_pitch_deg); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.state_x); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.state_y); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.state_z); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.roll_deg); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.pitch_deg); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.yaw_state_deg); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.vel_x); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.vel_y); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.vel_z); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.meas_x); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.meas_y); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.meas_z); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.residual_x); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.residual_y); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.residual_z); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.residual_h); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.gnss_age); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.dx_x); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.dx_y); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.dx_z); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.pos_dx_norm); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.rot_dx_x); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.rot_dx_y); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.rot_dx_z); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.p_pos_x); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.p_pos_y); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.p_pos_z); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.p_rot_x); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.p_rot_y); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.p_rot_z); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.process_time); fout_runtime_status << ",";
+    write_runtime_csv_double(fout_runtime_status, row.icp_time); fout_runtime_status << endl;
+}
+
+void append_raw_gnss_path(const double stamp, const V3D &enu_pos)
+{
+    geometry_msgs::PoseStamped pose_stamped;
+    pose_stamped.header.stamp = ros::Time().fromSec(stamp);
+    // Keep camera_init so RViz can display the raw ENU track without an extra TF.
+    pose_stamped.header.frame_id = "camera_init";
+    pose_stamped.pose.position.x = enu_pos(0);
+    pose_stamped.pose.position.y = enu_pos(1);
+    pose_stamped.pose.position.z = gnss_use_altitude ? enu_pos(2) : 0.0;
+    pose_stamped.pose.orientation.w = 1.0;
+
+    gnss_path_msg.header.stamp = pose_stamped.header.stamp;
+    gnss_path_msg.header.frame_id = pose_stamped.header.frame_id;
+    gnss_path_msg.poses.push_back(pose_stamped);
+}
 
 shared_ptr<Preprocess> p_pre(new Preprocess());
 shared_ptr<ImuProcess> p_imu(new ImuProcess());
@@ -465,6 +663,29 @@ double yaw_from_quaternion(const geometry_msgs::Quaternion &q)
     return atan2(siny_cosp, cosy_cosp);
 }
 
+double normalize_compass_yaw(const double raw_yaw)
+{
+    double yaw = compass_yaw_in_degrees ? raw_yaw * M_PI / 180.0 : raw_yaw;
+    if (compass_heading_clockwise_north)
+    {
+        yaw = M_PI / 2.0 - yaw;
+    }
+    return normalize_angle_rad(yaw);
+}
+
+void push_compass_measurement(const double stamp, const double yaw)
+{
+    CompassMeasure meas;
+    meas.time = stamp - compass_time_offset;
+    if (meas.time <= 0.0) meas.time = ros::Time::now().toSec();
+    meas.yaw = yaw;
+
+    mtx_buffer.lock();
+    compass_buffer.push_back(meas);
+    while (compass_buffer.size() > 500) compass_buffer.pop_front();
+    mtx_buffer.unlock();
+}
+
 void compass_cbk(const sensor_msgs::Imu::ConstPtr &msg)
 {
     if (!compass_en) return;
@@ -473,15 +694,36 @@ void compass_cbk(const sensor_msgs::Imu::ConstPtr &msg)
     const double q_norm = sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
     if (!isfinite(q_norm) || q_norm < 1e-6) return;
 
-    CompassMeasure meas;
-    meas.time = msg->header.stamp.toSec() - compass_time_offset;
-    if (meas.time <= 0.0) meas.time = ros::Time::now().toSec();
-    meas.yaw = yaw_from_quaternion(q);
+    const double stamp = msg->header.stamp.toSec();
+    const double raw_yaw = yaw_from_quaternion(q);
+    const double yaw = normalize_compass_yaw(raw_yaw);
+    push_compass_measurement(stamp, yaw);
 
-    mtx_buffer.lock();
-    compass_buffer.push_back(meas);
-    while (compass_buffer.size() > 500) compass_buffer.pop_front();
-    mtx_buffer.unlock();
+    RuntimeStatusLogRow row;
+    row.record = "compass_raw";
+    row.t = stamp;
+    row.compass_time = stamp - compass_time_offset;
+    row.raw_yaw_deg = raw_yaw * 180.0 / M_PI;
+    row.yaw_deg = yaw * 180.0 / M_PI;
+    write_runtime_status_row(row);
+}
+
+void compass_heading_cbk(const std_msgs::Float64::ConstPtr &msg)
+{
+    if (!compass_en) return;
+    if (!isfinite(msg->data)) return;
+
+    const double stamp = ros::Time::now().toSec();
+    const double yaw = normalize_compass_yaw(msg->data);
+    push_compass_measurement(stamp, yaw);
+
+    RuntimeStatusLogRow row;
+    row.record = "compass_raw";
+    row.t = stamp;
+    row.compass_time = stamp - compass_time_offset;
+    row.raw_yaw_deg = compass_yaw_in_degrees ? msg->data : msg->data * 180.0 / M_PI;
+    row.yaw_deg = yaw * 180.0 / M_PI;
+    write_runtime_status_row(row);
 }
 
 bool pop_compass_measurement(const double t, CompassMeasure &meas)
@@ -501,11 +743,28 @@ bool pop_compass_measurement(const double t, CompassMeasure &meas)
     return found && fabs(t - meas.time) <= compass_max_age;
 }
 
+bool gnss_measurement_after_start_delay(const double meas_time)
+{
+    if (gnss_start_delay <= 0.0) return true;
+    if (first_lidar_time <= 0.0) return false;
+    return meas_time >= first_lidar_time + gnss_start_delay;
+}
+
 void gnss_cbk(const sensor_msgs::NavSatFix::ConstPtr &msg)
 {
     ROS_INFO("Received GNSS status: %d", (int)msg->status.status);
     if (!gnss_en || msg->status.status < gnss_min_status) return;
     if (!isfinite(msg->latitude) || !isfinite(msg->longitude) || !isfinite(msg->altitude)) return;
+
+    double meas_time = msg->header.stamp.toSec() - gnss_time_offset;
+    if (meas_time <= 0.0) meas_time = ros::Time::now().toSec();
+    if (!gnss_measurement_after_start_delay(meas_time))
+    {
+        ROS_INFO_THROTTLE(2.0, "GNSS ignored by start delay: %.2fs/%.2fs",
+                          first_lidar_time > 0.0 ? meas_time - first_lidar_time : 0.0,
+                          gnss_start_delay);
+        return;
+    }
 
     const double lat = msg->latitude * M_PI / 180.0;
     const double lon = msg->longitude * M_PI / 180.0;
@@ -524,10 +783,19 @@ void gnss_cbk(const sensor_msgs::NavSatFix::ConstPtr &msg)
     }
 
     GnssMeasure meas;
-    meas.time = msg->header.stamp.toSec() - gnss_time_offset;
-    if (meas.time <= 0.0) meas.time = ros::Time::now().toSec();
+    meas.time = meas_time;
 
     meas.pos = ecef_to_enu(ecef);
+    append_raw_gnss_path(meas.time, meas.pos);
+    meas.status = (int)msg->status.status;
+    meas.cov_type = (int)msg->position_covariance_type;
+    meas.lat = msg->latitude;
+    meas.lon = msg->longitude;
+    meas.alt = msg->altitude;
+    meas.raw_cov = M3D::Zero();
+    meas.raw_cov(0, 0) = msg->position_covariance[0];
+    meas.raw_cov(1, 1) = msg->position_covariance[4];
+    meas.raw_cov(2, 2) = msg->position_covariance[8];
     
     double std_dev = gnss_pos_noise;
     if (msg->status.status >= 2) std_dev = 0.05;
@@ -543,6 +811,26 @@ void gnss_cbk(const sensor_msgs::NavSatFix::ConstPtr &msg)
         if (isfinite(cov_y) && cov_y > 0.0) meas.cov(1, 1) = std::max(cov_y, gnss_min_cov);
         if (isfinite(cov_z) && cov_z > 0.0) meas.cov(2, 2) = std::max(cov_z, gnss_min_cov);
     }
+
+    RuntimeStatusLogRow row;
+    row.record = "rtk_raw";
+    row.t = meas.time;
+    row.gnss_time = meas.time;
+    row.status = meas.status;
+    row.cov_type = meas.cov_type;
+    row.lat = meas.lat;
+    row.lon = meas.lon;
+    row.alt = meas.alt;
+    row.raw_e = meas.pos(0);
+    row.raw_n = meas.pos(1);
+    row.raw_u = meas.pos(2);
+    row.raw_cov_x = meas.raw_cov(0, 0);
+    row.raw_cov_y = meas.raw_cov(1, 1);
+    row.raw_cov_z = meas.raw_cov(2, 2);
+    row.used_cov_x = meas.cov(0, 0);
+    row.used_cov_y = meas.cov(1, 1);
+    row.used_cov_z = meas.cov(2, 2);
+    write_runtime_status_row(row);
 
     gnss_buffer.push_back(meas);
     while (gnss_buffer.size() > 200) gnss_buffer.pop_front();
@@ -566,6 +854,42 @@ bool pop_gnss_measurement(const double t, GnssMeasure &meas)
     return found && fabs(t - meas.time) <= gnss_max_age;
 }
 
+M3D yaw_rotation_matrix(const double yaw)
+{
+    M3D R_yaw;
+    R_yaw << cos(yaw), -sin(yaw), 0.0,
+             sin(yaw),  cos(yaw), 0.0,
+             0.0,       0.0,      1.0;
+    return R_yaw;
+}
+
+M3D pitch_rotation_matrix(const double pitch)
+{
+    M3D R_pitch;
+    R_pitch <<  cos(pitch), 0.0, sin(pitch),
+                0.0,        1.0, 0.0,
+               -sin(pitch), 0.0, cos(pitch);
+    return R_pitch;
+}
+
+M3D enu_to_map_rotation_matrix(const double yaw)
+{
+    const double pitch = gnss_pitch_deg * M_PI / 180.0;
+    return yaw_rotation_matrix(yaw) * pitch_rotation_matrix(pitch);
+}
+
+geometry_msgs::Quaternion quaternion_from_rotation(const M3D &R)
+{
+    Eigen::Quaterniond q(R);
+    q.normalize();
+    geometry_msgs::Quaternion msg;
+    msg.x = q.x();
+    msg.y = q.y();
+    msg.z = q.z();
+    msg.w = q.w();
+    return msg;
+}
+
 bool get_compass_alignment_yaw(const double t, const state_ikfom &state, double &enu_to_map_yaw)
 {
     CompassMeasure meas;
@@ -581,19 +905,68 @@ bool get_compass_alignment_yaw(const double t, const state_ikfom &state, double 
     return true;
 }
 
-void append_aligned_rtk_path(const double stamp, const V3D &meas_pos, const double fallback_z)
+V3D rtk_body_from_antenna(const V3D &antenna_pos, const M3D &body_rot)
+{
+    return antenna_pos - body_rot * Gnss_T_wrt_IMU;
+}
+
+void publish_rtk_odometry(const double stamp, const V3D &body_pos, const M3D &body_rot, const M3D &cov_enu)
+{
+    if (!pubRtkOdom) return;
+
+    rtkOdom.header.stamp = ros::Time().fromSec(stamp);
+    rtkOdom.header.frame_id = "camera_init";
+    rtkOdom.child_frame_id = "rtk_body";
+    rtkOdom.pose.pose.position.x = body_pos(0);
+    rtkOdom.pose.pose.position.y = body_pos(1);
+    rtkOdom.pose.pose.position.z = body_pos(2);
+    rtkOdom.pose.pose.orientation = quaternion_from_rotation(body_rot);
+
+    for (int i = 0; i < 36; i++) rtkOdom.pose.covariance[i] = 0.0;
+    const M3D cov_map = gnss_R_enu_to_map * cov_enu * gnss_R_enu_to_map.transpose();
+    rtkOdom.pose.covariance[0] = cov_map(0, 0);
+    rtkOdom.pose.covariance[1] = cov_map(0, 1);
+    rtkOdom.pose.covariance[2] = cov_map(0, 2);
+    rtkOdom.pose.covariance[6] = cov_map(1, 0);
+    rtkOdom.pose.covariance[7] = cov_map(1, 1);
+    rtkOdom.pose.covariance[8] = cov_map(1, 2);
+    rtkOdom.pose.covariance[12] = cov_map(2, 0);
+    rtkOdom.pose.covariance[13] = cov_map(2, 1);
+    rtkOdom.pose.covariance[14] = cov_map(2, 2);
+
+    pubRtkOdom.publish(rtkOdom);
+}
+
+void append_path_pose(nav_msgs::Path &path_msg, const double stamp, const V3D &pos, const M3D &body_rot)
 {
     geometry_msgs::PoseStamped pose_stamped;
     pose_stamped.header.stamp = ros::Time().fromSec(stamp);
     pose_stamped.header.frame_id = "camera_init";
-    pose_stamped.pose.position.x = meas_pos(0);
-    pose_stamped.pose.position.y = meas_pos(1);
-    pose_stamped.pose.position.z = gnss_use_altitude ? meas_pos(2) : fallback_z;
-    pose_stamped.pose.orientation.w = 1.0;
+    pose_stamped.pose.position.x = pos(0);
+    pose_stamped.pose.position.y = pos(1);
+    pose_stamped.pose.position.z = pos(2);
+    pose_stamped.pose.orientation = quaternion_from_rotation(body_rot);
 
-    rtk_path_msg.header.stamp = pose_stamped.header.stamp;
-    rtk_path_msg.header.frame_id = "camera_init";
-    rtk_path_msg.poses.push_back(pose_stamped);
+    path_msg.header.stamp = pose_stamped.header.stamp;
+    path_msg.header.frame_id = pose_stamped.header.frame_id;
+    path_msg.poses.push_back(pose_stamped);
+}
+
+void append_aligned_rtk_path(const double stamp, const V3D &antenna_pos, const V3D &body_pos,
+                             const M3D &body_rot, const M3D &cov_enu)
+{
+    append_path_pose(rtk_antenna_path_msg, stamp, antenna_pos, body_rot);
+    append_path_pose(rtk_path_msg, stamp, body_pos, body_rot);
+    publish_rtk_odometry(stamp, body_pos, body_rot, cov_enu);
+
+    if (fout_rtk_path)
+    {
+        fout_rtk_path << fixed << setprecision(9)
+                      << stamp << " "
+                      << body_pos(0) << " "
+                      << body_pos(1) << " "
+                      << body_pos(2) << endl;
+    }
 }
 
 M3D compute_gravity_alignment(const state_ikfom &state)
@@ -614,7 +987,10 @@ M3D compute_gravity_alignment(const state_ikfom &state)
     return -M3D::Identity();
 }
 
-bool estimate_initial_trajectory_yaw(const M3D &R_align, double &yaw, V3D &offset)
+bool estimate_initial_trajectory_yaw(const M3D &R_align, double &yaw, V3D &offset,
+                                     const bool use_yaw_prior = false,
+                                     const double yaw_prior = 0.0,
+                                     const double yaw_refine_limit = 0.0)
 {
     const int N = initial_alignment_buffer.size();
     if (N < gnss_align_init_samples) return false;
@@ -635,21 +1011,25 @@ bool estimate_initial_trajectory_yaw(const M3D &R_align, double &yaw, V3D &offse
         return false;
     }
 
-    double sum_gps_x = 0.0, sum_gps_y = 0.0;
-    double sum_lio_x = 0.0, sum_lio_y = 0.0;
+    double sum_gps_x = 0.0, sum_gps_y = 0.0, sum_gps_z = 0.0;
+    double sum_lio_x = 0.0, sum_lio_y = 0.0, sum_lio_z = 0.0;
     for (int i = 0; i < N; i++)
     {
         V3D gps_proj = R_align * initial_alignment_buffer[i].gps_enu;
         sum_gps_x += gps_proj(0);
         sum_gps_y += gps_proj(1);
+        sum_gps_z += gps_proj(2);
         sum_lio_x += initial_alignment_buffer[i].lio_map(0);
         sum_lio_y += initial_alignment_buffer[i].lio_map(1);
+        sum_lio_z += initial_alignment_buffer[i].lio_map(2);
     }
 
     const double mean_gps_x = sum_gps_x / N;
     const double mean_gps_y = sum_gps_y / N;
+    const double mean_gps_z = sum_gps_z / N;
     const double mean_lio_x = sum_lio_x / N;
     const double mean_lio_y = sum_lio_y / N;
+    const double mean_lio_z = sum_lio_z / N;
 
     double A = 0.0;
     double B = 0.0;
@@ -665,23 +1045,41 @@ bool estimate_initial_trajectory_yaw(const M3D &R_align, double &yaw, V3D &offse
         B += dx * qy - dy * qx;
     }
 
-    yaw = atan2(B, A);
+    const double optimal_yaw = atan2(B, A);
+    yaw = optimal_yaw;
+    if (use_yaw_prior)
+    {
+        double diff = normalize_angle_rad(optimal_yaw - yaw_prior);
+        diff = std::max(-yaw_refine_limit, std::min(yaw_refine_limit, diff));
+        yaw = normalize_angle_rad(yaw_prior + diff);
+    }
+
     M3D R_yaw;
     R_yaw << cos(yaw), -sin(yaw), 0.0,
              sin(yaw),  cos(yaw), 0.0,
              0.0,       0.0,      1.0;
     const M3D R = R_yaw * R_align;
 
-    V3D mean_gps(mean_gps_x, mean_gps_y, 0.0);
-    V3D mean_lio(mean_lio_x, mean_lio_y, 0.0);
+    V3D mean_gps(mean_gps_x, mean_gps_y, mean_gps_z);
+    V3D mean_lio(mean_lio_x, mean_lio_y, mean_lio_z);
     offset = mean_lio - R * mean_gps;
     if (!gnss_use_altitude)
     {
         offset(2) = mean_lio(2);
     }
 
-    ROS_INFO("GNSS trajectory align ready: yaw=%.3f deg samples=%d time=%.2f gps_disp=%.2f lio_disp=%.2f",
-             yaw * 180.0 / M_PI, N, elapsed, gps_disp, lio_disp);
+    if (use_yaw_prior)
+    {
+        ROS_INFO("GNSS compass-init trajectory align ready: yaw=%.3f deg prior=%.3f optimal=%.3f refine=%.3f/%.3f deg samples=%d time=%.2f gps_disp=%.2f lio_disp=%.2f",
+                 yaw * 180.0 / M_PI, yaw_prior * 180.0 / M_PI, optimal_yaw * 180.0 / M_PI,
+                 normalize_angle_rad(yaw - yaw_prior) * 180.0 / M_PI,
+                 yaw_refine_limit * 180.0 / M_PI, N, elapsed, gps_disp, lio_disp);
+    }
+    else
+    {
+        ROS_INFO("GNSS trajectory align ready: yaw=%.3f deg samples=%d time=%.2f gps_disp=%.2f lio_disp=%.2f",
+                 yaw * 180.0 / M_PI, N, elapsed, gps_disp, lio_disp);
+    }
     return true;
 }
 
@@ -690,9 +1088,50 @@ void publish_initial_aligned_rtk_path()
     for (int i = 0; i < (int)initial_alignment_buffer.size(); i++)
     {
         const InitialAlignmentSample &sample = initial_alignment_buffer[i];
-        V3D meas_pos = gnss_R_enu_to_map * sample.gps_enu + gnss_map_offset;
-        append_aligned_rtk_path(sample.time, meas_pos, sample.lio_map(2));
+        V3D antenna_pos = gnss_R_enu_to_map * sample.gps_enu + gnss_map_offset;
+        V3D body_pos = rtk_body_from_antenna(antenna_pos, sample.lio_rot);
+        append_aligned_rtk_path(sample.time, antenna_pos, body_pos, sample.lio_rot, Eye3d * gnss_pos_noise * gnss_pos_noise);
     }
+}
+
+void fill_gnss_runtime_fields(RuntimeStatusLogRow &row, const GnssMeasure &meas)
+{
+    row.gnss_time = meas.time;
+    row.status = meas.status;
+    row.cov_type = meas.cov_type;
+    row.lat = meas.lat;
+    row.lon = meas.lon;
+    row.alt = meas.alt;
+    row.raw_e = meas.pos(0);
+    row.raw_n = meas.pos(1);
+    row.raw_u = meas.pos(2);
+    row.raw_cov_x = meas.raw_cov(0, 0);
+    row.raw_cov_y = meas.raw_cov(1, 1);
+    row.raw_cov_z = meas.raw_cov(2, 2);
+    row.used_cov_x = meas.cov(0, 0);
+    row.used_cov_y = meas.cov(1, 1);
+    row.used_cov_z = meas.cov(2, 2);
+}
+
+void fill_state_runtime_fields(RuntimeStatusLogRow &row, const state_ikfom &state,
+                               const esekfom::esekf<state_ikfom, 12, input_ikfom>::cov &P)
+{
+    const V3D euler = SO3ToEuler(state.rot);
+    row.state_x = state.pos(0);
+    row.state_y = state.pos(1);
+    row.state_z = state.pos(2);
+    row.roll_deg = euler(0);
+    row.pitch_deg = euler(1);
+    row.yaw_state_deg = euler(2);
+    row.vel_x = state.vel(0);
+    row.vel_y = state.vel(1);
+    row.vel_z = state.vel(2);
+    row.p_pos_x = P(0, 0);
+    row.p_pos_y = P(1, 1);
+    row.p_pos_z = P(2, 2);
+    row.p_rot_x = P(3, 3);
+    row.p_rot_y = P(4, 4);
+    row.p_rot_z = P(5, 5);
 }
 
 void apply_gnss_update(const double t)
@@ -709,7 +1148,9 @@ void apply_gnss_update(const double t)
 
     const V3D pred = state.pos + state.rot * Gnss_T_wrt_IMU;
     double compass_enu_to_map_yaw = 0.0;
-    const bool compass_yaw_valid = get_compass_alignment_yaw(t, state, compass_enu_to_map_yaw);
+    const bool compass_align_mode = (gnss_align_mode == "compass" || gnss_align_mode == "compass_init");
+    const bool need_compass_yaw = (compass_align_mode && !gnss_map_align_set);
+    const bool compass_yaw_valid = need_compass_yaw && get_compass_alignment_yaw(t, state, compass_enu_to_map_yaw);
     
     // Extrapolate GNSS position to current LiDAR time using LIO velocity to compensate for time-sync lag
     V3D meas_enu = meas.pos;
@@ -727,7 +1168,10 @@ void apply_gnss_update(const double t)
 
     if (!gnss_map_align_set)
     {
-        R_align = compute_gravity_alignment(state);
+        // For compass/param alignment the ENU frame is only rotated around Z by yaw.
+        // Translation is initialized once to put the first RTK antenna point at the
+        // LIO-predicted antenna position; later samples keep this rigid transform.
+        R_align = (gnss_align_mode == "trajectory") ? compute_gravity_alignment(state) : Eye3d;
 
         if (gnss_align_mode == "trajectory")
         {
@@ -735,6 +1179,8 @@ void apply_gnss_update(const double t)
             sample.time = meas.time;
             sample.gps_enu = meas_enu;
             sample.lio_map = pred;
+            sample.lio_body_map = state.pos;
+            sample.lio_rot = state.rot.toRotationMatrix();
             initial_alignment_buffer.push_back(sample);
             while (initial_alignment_buffer.size() > 200)
             {
@@ -742,42 +1188,57 @@ void apply_gnss_update(const double t)
             }
 
             V3D trajectory_offset = Zero3d;
-            if (!estimate_initial_trajectory_yaw(R_align, yaw_offset_filter, trajectory_offset))
+            if (!estimate_initial_trajectory_yaw(R_align, yaw_offset_filter, trajectory_offset,
+                                                 false, yaw_offset_filter, 0.0))
             {
+                RuntimeStatusLogRow row;
+                row.record = "gnss_init_wait_trajectory";
+                row.t = t;
+                row.lidar_time = t;
+                row.gnss_age = t - meas.time;
+                row.align_set = gnss_map_align_set ? 1 : 0;
+                row.gps_update_count = gps_update_count;
+                row.align_yaw_deg = yaw_offset_filter * 180.0 / M_PI;
+                row.align_pitch_deg = gnss_pitch_deg;
+                fill_gnss_runtime_fields(row, meas);
+                fill_state_runtime_fields(row, state, P);
+                write_runtime_status_row(row);
                 return;
             }
-            yaw_filter_inited = true;
 
-            M3D R_yaw;
-            R_yaw << cos(yaw_offset_filter), -sin(yaw_offset_filter), 0.0,
-                     sin(yaw_offset_filter),  cos(yaw_offset_filter), 0.0,
-                     0.0,            0.0,           1.0;
-            gnss_R_enu_to_map = R_yaw * R_align;
+            gnss_R_enu_to_map = enu_to_map_rotation_matrix(yaw_offset_filter) * R_align;
             gnss_map_offset = trajectory_offset;
             gnss_map_align_set = true;
             publish_initial_aligned_rtk_path();
         }
         else
         {
-            if (gnss_align_mode == "compass" && !compass_yaw_valid)
+            if (compass_align_mode && !compass_yaw_valid)
             {
                 ROS_WARN_THROTTLE(1.0, "GNSS compass align waiting for valid compass yaw");
+                RuntimeStatusLogRow row;
+                row.record = "gnss_init_wait_compass";
+                row.t = t;
+                row.lidar_time = t;
+                row.gnss_age = t - meas.time;
+                row.align_set = gnss_map_align_set ? 1 : 0;
+                row.gps_update_count = gps_update_count;
+                fill_gnss_runtime_fields(row, meas);
+                fill_state_runtime_fields(row, state, P);
+                write_runtime_status_row(row);
                 return;
             }
         
-            yaw_offset_filter = (gnss_align_mode == "compass") ? compass_enu_to_map_yaw : gnss_yaw_deg * M_PI / 180.0;
+            yaw_offset_filter = compass_align_mode ? compass_enu_to_map_yaw : gnss_yaw_deg * M_PI / 180.0;
             yaw_filter_inited = true;
-
-            M3D R_yaw;
-            R_yaw << cos(yaw_offset_filter), -sin(yaw_offset_filter), 0.0,
-                     sin(yaw_offset_filter),  cos(yaw_offset_filter), 0.0,
-                     0.0,            0.0,           1.0;
                  
-            gnss_R_enu_to_map = R_yaw * R_align;
+            gnss_R_enu_to_map = enu_to_map_rotation_matrix(yaw_offset_filter) * R_align;
             gnss_map_offset = pred - gnss_R_enu_to_map * meas_enu;
             gnss_map_align_set = true;
-            V3D rtk_meas_pos = gnss_R_enu_to_map * meas_enu + gnss_map_offset;
-            append_aligned_rtk_path(meas.time, rtk_meas_pos, pred(2));
+            const M3D body_rot = state.rot.toRotationMatrix();
+            V3D rtk_antenna_pos = gnss_R_enu_to_map * meas_enu + gnss_map_offset;
+            V3D rtk_body_pos = rtk_body_from_antenna(rtk_antenna_pos, body_rot);
+            append_aligned_rtk_path(meas.time, rtk_antenna_pos, rtk_body_pos, body_rot, meas.cov);
         }
         
         ofstream fout_align;
@@ -796,6 +1257,30 @@ void apply_gnss_update(const double t)
                  gnss_R_enu_to_map(2,0), gnss_R_enu_to_map(2,1), gnss_R_enu_to_map(2,2));
         ROS_INFO("GNSS map offset initialized to: %.4f, %.4f, %.4f",
                  gnss_map_offset(0), gnss_map_offset(1), gnss_map_offset(2));
+        {
+            RuntimeStatusLogRow row;
+            row.record = "gnss_align";
+            row.t = t;
+            row.lidar_time = t;
+            row.gnss_age = t - meas.time;
+            row.align_set = gnss_map_align_set ? 1 : 0;
+            row.gps_update_count = gps_update_count;
+            row.align_yaw_deg = yaw_offset_filter * 180.0 / M_PI;
+            row.align_pitch_deg = gnss_pitch_deg;
+            V3D aligned_meas = gnss_R_enu_to_map * meas_enu + gnss_map_offset;
+            V3D aligned_body = rtk_body_from_antenna(aligned_meas, state.rot.toRotationMatrix());
+            V3D align_residual = aligned_meas - pred;
+            row.meas_x = aligned_body(0);
+            row.meas_y = aligned_body(1);
+            row.meas_z = aligned_body(2);
+            row.residual_x = align_residual(0);
+            row.residual_y = align_residual(1);
+            row.residual_z = align_residual(2);
+            row.residual_h = align_residual.head<2>().norm();
+            fill_gnss_runtime_fields(row, meas);
+            fill_state_runtime_fields(row, state, P);
+            write_runtime_status_row(row);
+        }
         if (!gnss_fusion_update_en)
         {
             return;
@@ -803,109 +1288,101 @@ void apply_gnss_update(const double t)
     }
     else
     {
-        // Update the display alignment before deciding whether this GNSS sample is safe for EKF fusion.
-        AlignmentPair ap;
-        ap.gps_enu = meas_enu;
-        ap.lio_map = pred;
-        alignment_buffer.push_back(ap);
-        while (alignment_buffer.size() > 50)
+        if (gnss_align_mode == "trajectory")
         {
-            alignment_buffer.pop_front();
-        }
-        
-        // 3. Compute optimal alignment using Kabsch algorithm (Procrustes alignment)
-        int N = alignment_buffer.size();
-        if (N >= 5)
-        {
-            double sum_gps_x = 0, sum_gps_y = 0;
-            double sum_lio_x = 0, sum_lio_y = 0;
-            
-            for (int i = 0; i < N; i++)
+            // Trajectory mode keeps the old windowed alignment refinement.
+            AlignmentPair ap;
+            ap.gps_enu = meas_enu;
+            ap.lio_map = pred;
+            alignment_buffer.push_back(ap);
+            while (alignment_buffer.size() > 50)
             {
-                V3D gps_proj = R_align * alignment_buffer[i].gps_enu;
-                sum_gps_x += gps_proj(0);
-                sum_gps_y += gps_proj(1);
+                alignment_buffer.pop_front();
+            }
+            
+            // 3. Compute optimal alignment using Kabsch algorithm (Procrustes alignment)
+            int N = alignment_buffer.size();
+            if (N >= 5)
+            {
+                double sum_gps_x = 0, sum_gps_y = 0;
+                double sum_lio_x = 0, sum_lio_y = 0;
                 
-                sum_lio_x += alignment_buffer[i].lio_map(0);
-                sum_lio_y += alignment_buffer[i].lio_map(1);
-            }
-            
-            double mean_gps_x = sum_gps_x / N;
-            double mean_gps_y = sum_gps_y / N;
-            double mean_lio_x = sum_lio_x / N;
-            double mean_lio_y = sum_lio_y / N;
-            
-            double A = 0.0;
-            double B = 0.0;
-            double gps_var_x = 0.0;
-            double gps_var_y = 0.0;
-            
-            for (int i = 0; i < N; i++)
-            {
-                V3D gps_proj = R_align * alignment_buffer[i].gps_enu;
-                double dx = gps_proj(0) - mean_gps_x;
-                double dy = gps_proj(1) - mean_gps_y;
+                for (int i = 0; i < N; i++)
+                {
+                    V3D gps_proj = R_align * alignment_buffer[i].gps_enu;
+                    sum_gps_x += gps_proj(0);
+                    sum_gps_y += gps_proj(1);
+                    
+                    sum_lio_x += alignment_buffer[i].lio_map(0);
+                    sum_lio_y += alignment_buffer[i].lio_map(1);
+                }
                 
-                double qx = alignment_buffer[i].lio_map(0) - mean_lio_x;
-                double qy = alignment_buffer[i].lio_map(1) - mean_lio_y;
+                double mean_gps_x = sum_gps_x / N;
+                double mean_gps_y = sum_gps_y / N;
+                double mean_lio_x = sum_lio_x / N;
+                double mean_lio_y = sum_lio_y / N;
                 
-                A += (dx * qx + dy * qy);
-                B += (dx * qy - dy * qx);
+                double A = 0.0;
+                double B = 0.0;
+                double gps_var_x = 0.0;
+                double gps_var_y = 0.0;
                 
-                gps_var_x += dx * dx;
-                gps_var_y += dy * dy;
-            }
-            
-            double gps_std = sqrt((gps_var_x + gps_var_y) / N);
-            
-            if (gnss_align_mode == "compass" && compass_yaw_valid)
-            {
-                double diff = normalize_angle_rad(compass_enu_to_map_yaw - yaw_offset_filter);
-                const double max_yaw_step = compass_max_step_deg * M_PI / 180.0;
-                diff = std::max(-max_yaw_step, std::min(max_yaw_step, diff));
-                yaw_offset_filter = normalize_angle_rad(yaw_offset_filter + compass_yaw_gain * diff);
-            }
-            // Update yaw from trajectory when the selected align mode is not compass.
-            else if (gnss_align_mode != "compass" && gps_std > 2.0)
-            {
-                double optimal_yaw = atan2(B, A);
-                double alpha = 0.1; // trajectory yaw correction gain
-                double diff = normalize_angle_rad(optimal_yaw - yaw_offset_filter);
+                for (int i = 0; i < N; i++)
+                {
+                    V3D gps_proj = R_align * alignment_buffer[i].gps_enu;
+                    double dx = gps_proj(0) - mean_gps_x;
+                    double dy = gps_proj(1) - mean_gps_y;
+                    
+                    double qx = alignment_buffer[i].lio_map(0) - mean_lio_x;
+                    double qy = alignment_buffer[i].lio_map(1) - mean_lio_y;
+                    
+                    A += (dx * qx + dy * qy);
+                    B += (dx * qy - dy * qx);
+                    
+                    gps_var_x += dx * dx;
+                    gps_var_y += dy * dy;
+                }
                 
-                yaw_offset_filter = normalize_angle_rad(yaw_offset_filter + alpha * diff);
+                double gps_std = sqrt((gps_var_x + gps_var_y) / N);
+                
+                if (gps_std > 2.0)
+                {
+                    double optimal_yaw = atan2(B, A);
+                    double alpha = 0.1; // trajectory yaw correction gain
+                    double diff = normalize_angle_rad(optimal_yaw - yaw_offset_filter);
+                    
+                    yaw_offset_filter = normalize_angle_rad(yaw_offset_filter + alpha * diff);
+                }
+                         
+                gnss_R_enu_to_map = enu_to_map_rotation_matrix(yaw_offset_filter) * R_align;
+                
+                // Update translation offset using centroids
+                V3D mean_gps(mean_gps_x, mean_gps_y, 0.0);
+                V3D mean_lio(mean_lio_x, mean_lio_y, 0.0);
+                
+                V3D target_offset = mean_lio - gnss_R_enu_to_map * mean_gps;
+                
+                if (!gnss_use_altitude)
+                {
+                    target_offset(2) = mean_lio(2); // keep Z residual mathematically zero
+                }
+                else
+                {
+                    double mean_gps_z = 0.0;
+                    for (int i = 0; i < N; i++) mean_gps_z += alignment_buffer[i].gps_enu(2);
+                    mean_gps_z /= N;
+                    target_offset(2) = mean_lio(2) - mean_gps_z;
+                }
+                
+                double beta = 0.1; // translation gain (smooth but fast enough to track drift)
+                gnss_map_offset = (1.0 - beta) * gnss_map_offset + beta * target_offset;
             }
-            
-            M3D R_yaw;
-            R_yaw << cos(yaw_offset_filter), -sin(yaw_offset_filter), 0.0,
-                     sin(yaw_offset_filter),  cos(yaw_offset_filter), 0.0,
-                     0.0,            0.0,           1.0;
-                     
-            gnss_R_enu_to_map = R_yaw * R_align;
-            
-            // Update translation offset using centroids
-            V3D mean_gps(mean_gps_x, mean_gps_y, 0.0);
-            V3D mean_lio(mean_lio_x, mean_lio_y, 0.0);
-            
-            V3D target_offset = mean_lio - gnss_R_enu_to_map * mean_gps;
-            
-            if (!gnss_use_altitude)
-            {
-                target_offset(2) = mean_lio(2); // keep Z residual mathematically zero
-            }
-            else
-            {
-                double mean_gps_z = 0.0;
-                for (int i = 0; i < N; i++) mean_gps_z += alignment_buffer[i].gps_enu(2);
-                mean_gps_z /= N;
-                target_offset(2) = mean_lio(2) - mean_gps_z;
-            }
-            
-            double beta = 0.1; // translation gain (smooth but fast enough to track drift)
-            gnss_map_offset = (1.0 - beta) * gnss_map_offset + beta * target_offset;
         }
 
         V3D meas_pos_temp = gnss_R_enu_to_map * meas_enu + gnss_map_offset;
-        append_aligned_rtk_path(meas.time, meas_pos_temp, pred(2));
+        const M3D body_rot = state.rot.toRotationMatrix();
+        V3D body_pos_temp = rtk_body_from_antenna(meas_pos_temp, body_rot);
+        append_aligned_rtk_path(meas.time, meas_pos_temp, body_pos_temp, body_rot, meas.cov);
         V3D residual_temp = meas_pos_temp - pred;
         V3D residual_enu_temp = gnss_R_enu_to_map.transpose() * residual_temp;
         
@@ -914,6 +1391,24 @@ void apply_gnss_update(const double t)
         {
             ROS_WARN("GPS update rejected: horizontal residual %.3f exceeds threshold %.3fm",
                      horiz_err, gnss_reject_horiz_thresh);
+            RuntimeStatusLogRow row;
+            row.record = "gnss_update_reject_horiz";
+            row.t = t;
+            row.lidar_time = t;
+            row.gnss_age = t - meas.time;
+            row.accepted = 0;
+            row.align_set = gnss_map_align_set ? 1 : 0;
+            row.gps_update_count = gps_update_count;
+            row.meas_x = body_pos_temp(0);
+            row.meas_y = body_pos_temp(1);
+            row.meas_z = body_pos_temp(2);
+            row.residual_x = residual_temp(0);
+            row.residual_y = residual_temp(1);
+            row.residual_z = residual_temp(2);
+            row.residual_h = horiz_err;
+            fill_gnss_runtime_fields(row, meas);
+            fill_state_runtime_fields(row, state, P);
+            write_runtime_status_row(row);
             return;
         }
         
@@ -924,11 +1419,47 @@ void apply_gnss_update(const double t)
             {
                 ROS_WARN("GPS update rejected: vertical residual %.3f exceeds threshold %.3fm",
                          vert_err, gnss_reject_vert_thresh);
+                RuntimeStatusLogRow row;
+                row.record = "gnss_update_reject_vert";
+                row.t = t;
+                row.lidar_time = t;
+                row.gnss_age = t - meas.time;
+                row.accepted = 0;
+                row.align_set = gnss_map_align_set ? 1 : 0;
+                row.gps_update_count = gps_update_count;
+                row.meas_x = body_pos_temp(0);
+                row.meas_y = body_pos_temp(1);
+                row.meas_z = body_pos_temp(2);
+                row.residual_x = residual_temp(0);
+                row.residual_y = residual_temp(1);
+                row.residual_z = residual_temp(2);
+                row.residual_h = horiz_err;
+                fill_gnss_runtime_fields(row, meas);
+                fill_state_runtime_fields(row, state, P);
+                write_runtime_status_row(row);
                 return;
             }
         }
         if (!gnss_fusion_update_en)
         {
+            RuntimeStatusLogRow row;
+            row.record = "gnss_display_only";
+            row.t = t;
+            row.lidar_time = t;
+            row.gnss_age = t - meas.time;
+            row.accepted = 0;
+            row.align_set = gnss_map_align_set ? 1 : 0;
+            row.gps_update_count = gps_update_count;
+            row.meas_x = body_pos_temp(0);
+            row.meas_y = body_pos_temp(1);
+            row.meas_z = body_pos_temp(2);
+            row.residual_x = residual_temp(0);
+            row.residual_y = residual_temp(1);
+            row.residual_z = residual_temp(2);
+            row.residual_h = horiz_err;
+            fill_gnss_runtime_fields(row, meas);
+            fill_state_runtime_fields(row, state, P);
+            write_runtime_status_row(row);
             return;
         }
     }
@@ -954,6 +1485,8 @@ void apply_gnss_update(const double t)
         H.block<3, 3>(0, 3) = -state.rot.toRotationMatrix() * lever_skew;
     }
 
+    const M3D meas_body_rot = state.rot.toRotationMatrix();
+    const V3D meas_body_pos = rtk_body_from_antenna(meas_pos, meas_body_rot);
     V3D residual = meas_pos - pred;
 
     // Define measurement covariance R (balance speed and smoothness with a 2.0m noise floor)
@@ -1009,15 +1542,32 @@ void apply_gnss_update(const double t)
     pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
     gps_update_count++;
 
-    geometry_msgs::PoseStamped pose_stamped;
-    pose_stamped.header.stamp = ros::Time().fromSec(meas.time);
-    pose_stamped.header.frame_id = "camera_init";
-    pose_stamped.pose.position.x = meas_pos(0);
-    pose_stamped.pose.position.y = meas_pos(1);
-    pose_stamped.pose.position.z = gnss_use_altitude ? meas_pos(2) : pred(2);
-    pose_stamped.pose.orientation.w = 1.0;
-    gnss_path_msg.header.stamp = ros::Time().fromSec(meas.time);
-    gnss_path_msg.poses.push_back(pose_stamped);
+    RuntimeStatusLogRow row;
+    row.record = "gnss_update";
+    row.t = t;
+    row.lidar_time = t;
+    row.gnss_age = t - meas.time;
+    row.accepted = 1;
+    row.align_set = gnss_map_align_set ? 1 : 0;
+    row.gps_update_count = gps_update_count;
+    row.meas_x = meas_body_pos(0);
+    row.meas_y = meas_body_pos(1);
+    row.meas_z = meas_body_pos(2);
+    row.residual_x = residual(0);
+    row.residual_y = residual(1);
+    row.residual_z = residual(2);
+    row.residual_h = residual.head<2>().norm();
+    row.dx_x = dx(0);
+    row.dx_y = dx(1);
+    row.dx_z = dx(2);
+    row.pos_dx_norm = pos_dx_norm;
+    row.rot_dx_x = rot_dx_raw(0);
+    row.rot_dx_y = rot_dx_raw(1);
+    row.rot_dx_z = rot_dx_raw(2);
+    fill_gnss_runtime_fields(row, meas);
+    fill_state_runtime_fields(row, state, P);
+    write_runtime_status_row(row);
+
 }
 
 double lidar_mean_scantime = 0.0;
@@ -1452,6 +2002,8 @@ int main(int argc, char** argv)
     nh.param<double>("common/gnss_max_age", gnss_max_age, 0.2);
     nh.param<double>("common/gnss_time_offset", gnss_time_offset, 0.0);
     nh.param<double>("common/gnss_yaw_deg", gnss_yaw_deg, 0.0);
+    nh.param<double>("common/gnss_pitch_deg", gnss_pitch_deg, 0.0);
+    nh.param<double>("common/gnss_start_delay", gnss_start_delay, 0.0);
     nh.param<bool>("common/gnss_use_altitude", gnss_use_altitude, true);
     nh.param<double>("common/gnss_reject_horiz_thresh", gnss_reject_horiz_thresh, 30.0);
     nh.param<double>("common/gnss_reject_vert_thresh", gnss_reject_vert_thresh, 30.0);
@@ -1461,13 +2013,17 @@ int main(int argc, char** argv)
     nh.param<int>("common/gnss_align_init_samples", gnss_align_init_samples, 40);
     nh.param<double>("common/gnss_align_init_time", gnss_align_init_time, 50.0);
     nh.param<double>("common/gnss_align_min_distance", gnss_align_min_distance, 15.0);
+    nh.param<double>("common/gnss_compass_init_yaw_refine_deg", gnss_compass_init_yaw_refine_deg, 10.0);
     nh.param<bool>("common/compass_en", compass_en, false);
     nh.param<string>("common/compass_topic", compass_topic, "/compass");
+    nh.param<string>("common/compass_msg_type", compass_msg_type, "imu");
     nh.param<double>("common/compass_time_offset", compass_time_offset, 0.0);
     nh.param<double>("common/compass_max_age", compass_max_age, 0.2);
     nh.param<double>("common/compass_yaw_offset_deg", compass_yaw_offset_deg, gnss_yaw_deg);
     nh.param<double>("common/compass_max_step_deg", compass_max_step_deg, 5.0);
     nh.param<double>("common/compass_yaw_gain", compass_yaw_gain, 0.2);
+    nh.param<bool>("common/compass_yaw_in_degrees", compass_yaw_in_degrees, false);
+    nh.param<bool>("common/compass_heading_clockwise_north", compass_heading_clockwise_north, false);
     nh.param<bool>("common/time_sync_en", time_sync_en, false);
     nh.param<double>("common/time_offset_lidar_to_imu", time_diff_lidar_to_imu, 0.0);
     nh.param<double>("filter_size_corner",filter_size_corner_min,0.5);
@@ -1522,9 +2078,7 @@ int main(int argc, char** argv)
     Lidar_R_wrt_IMU<<MAT_FROM_ARRAY(extrinR);
     Gnss_T_wrt_IMU<<VEC_FROM_ARRAY(gnss_extrinT);
     const double gnss_yaw = gnss_yaw_deg * M_PI / 180.0;
-    gnss_R_enu_to_map << cos(gnss_yaw), -sin(gnss_yaw), 0.0,
-                         sin(gnss_yaw),  cos(gnss_yaw), 0.0,
-                         0.0,            0.0,           1.0;
+    gnss_R_enu_to_map = enu_to_map_rotation_matrix(gnss_yaw);
     p_imu->set_extrinsic(Lidar_T_wrt_IMU, Lidar_R_wrt_IMU);
     p_imu->set_gyr_cov(V3D(gyr_cov, gyr_cov, gyr_cov));
     p_imu->set_acc_cov(V3D(acc_cov, acc_cov, acc_cov));
@@ -1544,6 +2098,9 @@ int main(int argc, char** argv)
     fout_pre.open(DEBUG_FILE_DIR("mat_pre.txt"),ios::out);
     fout_out.open(DEBUG_FILE_DIR("mat_out.txt"),ios::out);
     fout_dbg.open(DEBUG_FILE_DIR("dbg.txt"),ios::out);
+    fout_rtk_path.open(DEBUG_FILE_DIR("rtk_path.txt"), ios::out);
+    fout_runtime_status.open(DEBUG_FILE_DIR("runtime_status.csv"), ios::out);
+    write_runtime_status_header();
     if (fout_pre && fout_out)
         cout << "~~~~"<<ROOT_DIR<<" file opened" << endl;
     else
@@ -1563,9 +2120,18 @@ int main(int argc, char** argv)
     ros::Subscriber sub_compass;
     if (compass_en)
     {
-        sub_compass = nh.subscribe(compass_topic, 2000, compass_cbk);
-        ROS_INFO("Compass yaw fusion enabled, topic: %s, yaw offset: %.3f deg",
-                 compass_topic.c_str(), compass_yaw_offset_deg);
+        if (compass_msg_type == "heading" || compass_msg_type == "float64" || compass_msg_type == "std_msgs/Float64")
+        {
+            sub_compass = nh.subscribe(compass_topic, 2000, compass_heading_cbk);
+        }
+        else
+        {
+            sub_compass = nh.subscribe(compass_topic, 2000, compass_cbk);
+        }
+        ROS_INFO("Compass yaw alignment enabled, mode: %s, topic: %s, msg_type: %s, yaw offset: %.3f deg, pitch: %.3f deg, gnss_start_delay: %.3f s, degrees: %d, clockwise_north: %d",
+                 gnss_align_mode.c_str(), compass_topic.c_str(), compass_msg_type.c_str(),
+                 compass_yaw_offset_deg, gnss_pitch_deg, gnss_start_delay,
+                 compass_yaw_in_degrees, compass_heading_clockwise_north);
     }
     ros::Publisher pubLaserCloudFull = nh.advertise<sensor_msgs::PointCloud2>
             ("/cloud_registered", 100000);
@@ -1583,6 +2149,10 @@ int main(int argc, char** argv)
             ("/gps_path", 100000);
     ros::Publisher pubRtkPath       = nh.advertise<nav_msgs::Path>
             ("/rtk_path", 100000);
+    ros::Publisher pubRtkAntennaPath = nh.advertise<nav_msgs::Path>
+            ("/rtk_antenna_path", 100000);
+    pubRtkOdom = nh.advertise<nav_msgs::Odometry>
+            ("/rtk_odometry", 100000);
 //------------------------------------------------------------------------------------------------------
     signal(SIGINT, SigHandle);
     ros::Rate rate(5000);
@@ -1711,7 +2281,27 @@ int main(int argc, char** argv)
             t3 = omp_get_wtime();
             map_incremental();
             t5 = omp_get_wtime();
-            
+
+            RuntimeStatusLogRow frame_row;
+            frame_row.record = "frame";
+            frame_row.t = lidar_end_time;
+            frame_row.lidar_time = Measures.lidar_beg_time;
+            frame_row.align_set = gnss_map_align_set ? 1 : 0;
+            frame_row.gps_update_count = gps_update_count;
+            frame_row.feats_undistort_size = feats_undistort->points.size();
+            frame_row.feats_down_size = feats_down_size;
+            frame_row.map_points = ikdtree.size();
+            frame_row.process_time = t5 - t0;
+            frame_row.icp_time = t_update_end - t_update_start;
+            mtx_buffer.lock();
+            frame_row.lidar_buffer_size = lidar_buffer.size();
+            frame_row.imu_buffer_size = imu_buffer.size();
+            frame_row.gnss_buffer_size = gnss_buffer.size();
+            frame_row.compass_buffer_size = compass_buffer.size();
+            mtx_buffer.unlock();
+            fill_state_runtime_fields(frame_row, state_point, kf.get_P());
+            write_runtime_status_row(frame_row);
+	            
             /******* Publish points *******/
             if (path_en)                         
             {
@@ -1722,6 +2312,9 @@ int main(int argc, char** argv)
                 rtk_path_msg.header.stamp = ros::Time().fromSec(lidar_end_time);
                 rtk_path_msg.header.frame_id = "camera_init";
                 pubRtkPath.publish(rtk_path_msg);
+                rtk_antenna_path_msg.header.stamp = ros::Time().fromSec(lidar_end_time);
+                rtk_antenna_path_msg.header.frame_id = "camera_init";
+                pubRtkAntennaPath.publish(rtk_antenna_path_msg);
             }
             if (scan_pub_en || pcd_save_en)      publish_frame_world(pubLaserCloudFull);
             if (scan_pub_en && scan_body_pub_en) publish_frame_body(pubLaserCloudFull_body);

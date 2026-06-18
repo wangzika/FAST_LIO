@@ -2,32 +2,38 @@ common:
     lid_topic:  "/livox/lidar"
     imu_topic:  "/livox/imu"
     gnss_en: true
-    gnss_topic: "/gps/fix"
-    gnss_min_status: 1
-    gnss_pos_noise: 0.5
-    gnss_min_cov: 0.001
-    gnss_max_age: 0.9
-    gnss_time_offset: 0.0      # GNSS stamp correction: corrected_stamp = stamp - offset
-    gnss_yaw_deg: 98        # yaw from GNSS ENU frame to FAST-LIO camera_init frame -96.773 
-    gnss_use_altitude: false
-    gnss_reject_horiz_thresh: 30.0
-    gnss_reject_vert_thresh: 30.0
-    gnss_fusion_update_en: true   # true: use GNSS position to update LIO state
-    gnss_update_attitude_en: false # false: GNSS updates position only, never roll/pitch/yaw
-    gnss_align_mode: "trajectory"  # trajectory: estimate yaw from early LIO/GNSS path; compass: use /compass; param: use gnss_yaw_deg
-    gnss_align_init_samples: 40
-    gnss_align_init_time: 50.0
-    gnss_align_min_distance: 15.0
-    compass_en: true
-    compass_topic: "/compass"
-    compass_time_offset: 0.0
-    compass_max_age: 0.2
-    compass_yaw_offset_deg: 15.573  # compass heading correction before deriving ENU->camera_init yaw
-    compass_max_step_deg: 5.0       # max ENU->camera_init yaw alignment change per GNSS update
-    compass_yaw_gain: 0.2           # low-pass gain for compass-derived GNSS/LIO alignment yaw
-    time_sync_en: true          # ONLY turn on when external time synchronization is really not possible
-    time_offset_lidar_to_imu: 0.0 # Time offset between lidar and IMU calibrated by other algorithms, e.g. LI-Init (can be found in README).
-                                  # This param will take effect no matter what time_sync_en is. So if the time offset is not known exactly, please set as 0.0
+    gnss_topic: "/gps/fix"       # RTK/GNSS位置输入topic，推荐使用sensor_msgs/NavSatFix格式的/gps/fix
+    gnss_min_status: 1           # 最低GNSS状态要求；1/2都会使用，低于1的数据丢弃
+    gnss_pos_noise: 0.5          # GNSS默认位置噪声，单位m；没有可靠协方差时使用
+    gnss_min_cov: 0.001          # GNSS协方差下限，防止协方差过小导致滤波器过度相信RTK
+    gnss_max_age: 0.9            # GNSS与当前LiDAR帧允许的最大时间差，单位s；超时则不用
+    gnss_time_offset: 0.0        # GNSS时间戳修正：修正后时间 = 原始stamp - offset
+    gnss_start_delay: 30.0       # RTK启用延迟，单位s；第一帧LiDAR后多少秒才开始使用/显示RTK，前期坏RTK会被丢弃
+    gnss_yaw_deg: 98             # param模式下使用的ENU到FAST-LIO camera_init的yaw角，单位deg
+    gnss_pitch_deg: 26.0          # ENU到camera_init的固定pitch俯仰角，单位deg；雷达/IMU倾斜安装时填写，正方向为右手系绕Y轴
+    gnss_use_altitude: false     # 是否使用GNSS高程；false表示只约束XY，Z使用LIO高度
+    gnss_reject_horiz_thresh: 30.0 # 水平残差拒绝阈值，单位m；超过则认为GNSS跳点
+    gnss_reject_vert_thresh: 30.0  # 垂直残差拒绝阈值，单位m；gnss_use_altitude=false时基本不用
+    gnss_fusion_update_en: true  # 是否用GNSS位置更新LIO状态；true表示参与EKF融合
+    gnss_update_attitude_en: false # 是否允许GNSS更新姿态；false表示只修位置，不修roll/pitch/yaw
+    gnss_align_mode: "compass_init" # 对齐模式：trajectory用轨迹估计yaw/平移；compass_init只用磁罗盘yaw初始化一次；param用gnss_yaw_deg
+    gnss_align_init_samples: 10  # trajectory模式初始对齐至少需要的GNSS/LIO匹配点数
+    gnss_align_init_time: 8.0    # trajectory模式初始对齐至少等待的数据时长，单位s
+    gnss_align_min_distance: 2.0 # trajectory模式初始对齐要求的最小运动距离，单位m；避免静止时用噪声对齐
+    gnss_compass_init_yaw_refine_deg: 0.0 # 保留参数；当前compass_init为yaw-only，不再用轨迹微调yaw
+    compass_en: true             # 是否启用磁罗盘yaw
+    compass_topic: "/compass"    # 磁罗盘输入topic
+    compass_msg_type: "imu"      # 磁罗盘消息类型；imu表示sensor_msgs/Imu.orientation，float64表示std_msgs/Float64
+    compass_yaw_in_degrees: false # float64模式下yaw/heading是否为角度制；imu四元数模式下保持false
+    compass_heading_clockwise_north: false # true表示罗盘航向0=北90=东顺时针；false表示ENU yaw:0=东逆时针为正
+    compass_time_offset: 0.0     # 磁罗盘时间戳修正，单位s
+    compass_max_age: 0.2         # 磁罗盘与当前LiDAR帧允许的最大时间差，单位s
+    compass_yaw_offset_deg: 90.0 # 磁罗盘yaw修正量，单位deg；用于把磁罗盘方向修到车体/LIO方向
+    compass_max_step_deg: 5.0    # 保留参数；当前compass_init不会持续修改yaw
+    compass_yaw_gain: 0.2        # 保留参数；当前compass_init不会持续低通跟踪yaw
+    time_sync_en: true           # 是否启用FAST-LIO内部时间同步；仅在外部硬同步不可靠时建议开启
+    time_offset_lidar_to_imu: 0.0 # LiDAR到IMU的固定时间偏差，单位s；未知时保持0
+                                  # 该参数不受time_sync_en影响，始终会参与时间修正
 
 preprocess:
     lidar_type: 1                # 1 for Livox serials LiDAR, 2 for Velodyne LiDAR, 3 for ouster LiDAR, 
@@ -43,7 +49,7 @@ mapping:
     det_range:     100.0
     extrinsic_est_en:  false      # true: enable the online estimation of IMU-LiDAR extrinsic
     extrinsic_T: [ -0.011, -0.02329, 0.04412 ]
-    gnss_extrinsic_T: [ -0.6, 0.1, 0.1 ] # GNSS antenna position in IMU/body frame
+    gnss_extrinsic_T: [ -0.6, 0.1, 0.1 ] # RTK天线在IMU/body坐标系下的位置：后60cm，左10cm，上10cm；用于发布/融合RTK body位置
     extrinsic_R: [ 1, 0, 0,
                    0, 1, 0,
                    0, 0, 1]

@@ -3,7 +3,8 @@
 
     <arg name="rviz" default="true" />
     <arg name="play_rate" default="5.0" />
-    <arg name="bag_file" default="/home/ys/fastlio_ws/2026-06-12-17-49-16.bag" />
+    <!-- <arg name="bag_file" default="/home/ys/fastlio_ws/2026-06-12-17-49-16.bag" />   /home/ys/fastlio_ws/2026-06-13-17-44-19.bag -->
+    <arg name="bag_file" default="/home/ys/fastlio_ws/2026-06-13-17-44-19.bag" />   /home/ys/fastlio_ws/2026-06-13-17-44-19.bag
 
     <!-- Enable simulation time for rosbag clock synchronization -->
     <param name="/use_sim_time" value="true" />
